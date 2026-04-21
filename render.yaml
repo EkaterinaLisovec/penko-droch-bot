@@ -1,0 +1,10 @@
+services:
+  - type: worker
+    name: famili-droch-bot
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    autoDeployTrigger: commit
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
