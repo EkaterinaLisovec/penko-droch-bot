@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
@@ -38,19 +39,23 @@ import org.telegram.telegrambots.meta.generics.TelegramClient;
 public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     private static final String ADD_BUTTON = "Добавить дело";
     private static final String LIST_BUTTON = "Список дел";
+    private static final String REGULAR_BUTTON = "Регулярные дела";
     private static final String BROADCAST_BUTTON = "Рассылка";
+    private static final String HOME_BUTTON = "Вернуться на главный экран";
     private static final Path TODOS_FILE = Path.of("todos.txt");
+    private static final Path REGULARS_FILE = Path.of("regulars.txt");
     private static final Path BROADCASTS_FILE = Path.of("broadcasts.txt");
     private static final Path USERS_FILE = Path.of("users.txt");
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm");
 
     private final TelegramClient telegramClient;
     private final List<String> todos = Collections.synchronizedList(new ArrayList<>());
+    private final List<String> regulars = Collections.synchronizedList(new ArrayList<>());
     private final Map<Long, Mode> chatModes = new ConcurrentHashMap<>();
     private final Map<Long, BroadcastConfig> broadcasts = new ConcurrentHashMap<>();
     private final Map<String, Long> usersByUsername = new ConcurrentHashMap<>();
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
-        Thread thread = new Thread(r, "todo-broadcast");
+        Thread thread = new Thread(r, "todo-bot-scheduler");
         thread.setDaemon(true);
         return thread;
     });
@@ -58,9 +63,11 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     public TodoBot(TelegramClient telegramClient) {
         this.telegramClient = telegramClient;
         loadTodos();
+        loadRegulars();
         loadUsers();
         loadBroadcasts();
         rescheduleAllBroadcasts();
+        scheduleNextRegularsRollup();
     }
 
     @Override
@@ -85,14 +92,27 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
 
         if ("/start".equals(text)) {
             chatModes.put(chatId, Mode.IDLE);
-            send(chatId, "Привет. Это общий список дел.", menuKeyboard());
+            send(chatId, "Привет. Это общий список дел.", mainMenuKeyboard());
+            return;
+        }
+
+        if (HOME_BUTTON.equals(text)) {
+            chatModes.put(chatId, Mode.IDLE);
+            send(chatId, "Главное меню.", mainMenuKeyboard());
             return;
         }
 
         if (mode == Mode.ADDING_TODO) {
             addTodo(text);
             chatModes.put(chatId, Mode.IDLE);
-            send(chatId, "Добавил и сохранил: " + text, menuKeyboard());
+            send(chatId, "Добавил и сохранил: " + text, mainMenuKeyboard());
+            return;
+        }
+
+        if (mode == Mode.ADDING_REGULAR) {
+            addRegular(text);
+            chatModes.put(chatId, Mode.IDLE);
+            send(chatId, "Добавил регулярное дело: " + text, regularMenuKeyboard());
             return;
         }
 
@@ -111,18 +131,34 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             return;
         }
 
+        if (REGULAR_BUTTON.equals(text)) {
+            send(chatId, buildRegularsText(), regularMenuKeyboard());
+            return;
+        }
+
+        if ("Добавить регулярное дело".equals(text)) {
+            chatModes.put(chatId, Mode.ADDING_REGULAR);
+            send(chatId, "Напиши регулярное дело одним сообщением.", regularMenuKeyboard());
+            return;
+        }
+
+        if ("Список регулярных дел".equals(text)) {
+            send(chatId, buildRegularsText(), regularTasksKeyboard());
+            return;
+        }
+
         if (ADD_BUTTON.equals(text)) {
             chatModes.put(chatId, Mode.ADDING_TODO);
-            send(chatId, "Напиши дело одним сообщением.", menuKeyboard());
+            send(chatId, "Напиши дело одним сообщением.", mainMenuKeyboard());
             return;
         }
 
         if (BROADCAST_BUTTON.equals(text)) {
-            send(chatId, broadcastStatusText(chatId), broadcastKeyboard(chatId));
+            send(chatId, broadcastStatusText(chatId), broadcastMenuKeyboard(chatId));
             return;
         }
 
-        send(chatId, "Нажми кнопку в меню.", menuKeyboard());
+        send(chatId, "Нажми кнопку в меню.", mainMenuKeyboard());
     }
 
     private void registerPrivateUser(String username, long chatId) {
@@ -137,6 +173,13 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         }
     }
 
+    private void addRegular(String regular) {
+        synchronized (regulars) {
+            regulars.add(regular);
+            saveRegulars();
+        }
+    }
+
     private void handleBroadcastTimeInput(long chatId, String text) {
         try {
             BroadcastConfig config = getOrCreateBroadcast(chatId);
@@ -144,9 +187,9 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             chatModes.put(chatId, Mode.IDLE);
             saveBroadcasts();
             rescheduleBroadcast(chatId);
-            send(chatId, "Время рассылки сохранено: " + config.time.format(TIME_FORMAT), broadcastKeyboard(chatId));
+            send(chatId, "Время рассылки сохранено: " + config.time.format(TIME_FORMAT), broadcastMenuKeyboard(chatId));
         } catch (DateTimeParseException e) {
-            send(chatId, "Нужно время в формате HH:MM, например 09:30.", menuKeyboard());
+            send(chatId, "Нужно время в формате HH:MM, например 09:30.", broadcastMenuKeyboard(chatId));
         }
     }
 
@@ -155,15 +198,16 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         String username = normalizeUsername(text);
         Long userChatId = usersByUsername.get(username);
         if (userChatId == null) {
-            send(chatId, "Пользователь не найден. Он должен сначала написать боту в личку и нажать /start.", broadcastKeyboard(chatId));
+            send(chatId, "Пользователь не найден. Он должен сначала написать боту в личку и нажать /start.", broadcastMenuKeyboard(chatId));
             return;
         }
 
         config.usernames.add(username);
+        config.userChatIds.put(username, userChatId);
         chatModes.put(chatId, Mode.IDLE);
         saveBroadcasts();
         rescheduleBroadcast(chatId);
-        send(chatId, "Добавил @" + username + " в рассылку этого чата.", broadcastKeyboard(chatId));
+        send(chatId, "Добавил @" + username + " в рассылку этого чата.", broadcastMenuKeyboard(chatId));
     }
 
     private void handleCallback(CallbackQuery callbackQuery) {
@@ -182,8 +226,19 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             throw new RuntimeException("Не смог подтвердить нажатие кнопки", e);
         }
 
+        if ("HOME".equals(data)) {
+            chatModes.put(chatId, Mode.IDLE);
+            send(chatId, "Главное меню.", mainMenuKeyboard());
+            return;
+        }
+
         if (data.startsWith("DEL:")) {
-            handleDeleteCallback(chatId, data);
+            handleTodoDeleteCallback(chatId, data);
+            return;
+        }
+
+        if (data.startsWith("REG:DEL:")) {
+            handleRegularDeleteCallback(chatId, data);
             return;
         }
 
@@ -191,15 +246,10 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             String username = normalizeUsername(data.substring("BCAST:DELUSER:".length()));
             BroadcastConfig config = getOrCreateBroadcast(chatId);
             config.usernames.remove(username);
+            config.userChatIds.remove(username);
             saveBroadcasts();
             rescheduleBroadcast(chatId);
             send(chatId, "Удалил @" + username + " из рассылки этого чата.", broadcastUsersKeyboard(chatId));
-            return;
-        }
-
-        if ("HOME".equals(data)) {
-            chatModes.put(chatId, Mode.IDLE);
-            send(chatId, "Главное меню.", menuKeyboard());
             return;
         }
 
@@ -209,24 +259,29 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
                 config.enabled = !config.enabled;
                 saveBroadcasts();
                 rescheduleBroadcast(chatId);
-                send(chatId, broadcastStatusText(chatId), broadcastKeyboard(chatId));
+                send(chatId, broadcastStatusText(chatId), broadcastMenuKeyboard(chatId));
             }
             case "BCAST:TIME" -> {
                 chatModes.put(chatId, Mode.SETTING_BROADCAST_TIME);
-                send(chatId, "Напиши новое время в формате HH:MM.", menuKeyboard());
+                send(chatId, "Напиши новое время в формате HH:MM.", broadcastMenuKeyboard(chatId));
             }
             case "BCAST:ADD_USER" -> {
                 chatModes.put(chatId, Mode.ADDING_BROADCAST_USER);
-                send(chatId, "Отправь @username пользователя. Он должен уже написать боту в личку и нажать /start.", broadcastKeyboard(chatId));
+                send(chatId, "Отправь @username пользователя. Он должен уже написать боту в личку и нажать /start.", broadcastMenuKeyboard(chatId));
             }
             case "BCAST:LIST_USERS" -> send(chatId, broadcastUsersText(chatId), broadcastUsersKeyboard(chatId));
-            case "BCAST:SHOW" -> send(chatId, broadcastStatusText(chatId), broadcastKeyboard(chatId));
+            case "BCAST:SHOW" -> send(chatId, broadcastStatusText(chatId), broadcastMenuKeyboard(chatId));
+            case "REG:ADD" -> {
+                chatModes.put(chatId, Mode.ADDING_REGULAR);
+                send(chatId, "Напиши регулярное дело одним сообщением.", regularMenuKeyboard());
+            }
+            case "REG:LIST" -> send(chatId, buildRegularsText(), regularTasksKeyboard());
             default -> {
             }
         }
     }
 
-    private void handleDeleteCallback(long chatId, String data) {
+    private void handleTodoDeleteCallback(long chatId, String data) {
         int index = Integer.parseInt(data.substring(4));
         synchronized (todos) {
             if (index < 0 || index >= todos.size()) {
@@ -240,6 +295,20 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         }
     }
 
+    private void handleRegularDeleteCallback(long chatId, String data) {
+        int index = Integer.parseInt(data.substring("REG:DEL:".length()));
+        synchronized (regulars) {
+            if (index < 0 || index >= regulars.size()) {
+                send(chatId, "Это регулярное дело уже удалено.", regularTasksKeyboard());
+                return;
+            }
+
+            String removed = regulars.remove(index);
+            saveRegulars();
+            send(chatId, "Удалил регулярное дело: " + removed, regularTasksKeyboard());
+        }
+    }
+
     private String buildTodoList() {
         synchronized (todos) {
             if (todos.isEmpty()) {
@@ -250,6 +319,21 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             for (int i = 0; i < todos.size(); i++) {
                 builder.append(i + 1).append(". ").append(todos.get(i)).append('\n');
             }
+            return builder.toString();
+        }
+    }
+
+    private String buildRegularsText() {
+        synchronized (regulars) {
+            if (regulars.isEmpty()) {
+                return "Регулярные дела пусты.\n\nОни автоматически будут добавляться в основной список каждый 28-й день месяца в 09:00.";
+            }
+
+            StringBuilder builder = new StringBuilder("Регулярные дела:\n");
+            for (int i = 0; i < regulars.size(); i++) {
+                builder.append(i + 1).append(". ").append(regulars.get(i)).append('\n');
+            }
+            builder.append('\n').append("Авто-добавление в основной список: каждый 28-й день месяца в 09:00.");
             return builder.toString();
         }
     }
@@ -271,6 +355,26 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             Files.write(TODOS_FILE, todos, StandardCharsets.UTF_8);
         } catch (IOException e) {
             throw new RuntimeException("Не смог сохранить список дел", e);
+        }
+    }
+
+    private void loadRegulars() {
+        if (!Files.exists(REGULARS_FILE)) {
+            return;
+        }
+
+        try {
+            regulars.addAll(Files.readAllLines(REGULARS_FILE, StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            throw new RuntimeException("Не смог прочитать файл регулярных дел", e);
+        }
+    }
+
+    private void saveRegulars() {
+        try {
+            Files.write(REGULARS_FILE, regulars, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new RuntimeException("Не смог сохранить регулярные дела", e);
         }
     }
 
@@ -401,11 +505,16 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             return;
         }
 
-        long delayMillis = calculateDelayMillis(config.time);
+        long delayMillis = calculateDelayUntilBroadcast(config.time);
         config.scheduledBroadcast = scheduler.schedule(() -> runBroadcast(chatId), delayMillis, TimeUnit.MILLISECONDS);
     }
 
-    private long calculateDelayMillis(LocalTime time) {
+    private void scheduleNextRegularsRollup() {
+        long delayMillis = calculateDelayForMonthlyRegulars();
+        scheduler.schedule(this::runRegularsRollup, delayMillis, TimeUnit.MILLISECONDS);
+    }
+
+    private long calculateDelayUntilBroadcast(LocalTime time) {
         LocalDateTime now = LocalDateTime.now();
         LocalDateTime nextRun = now.withHour(time.getHour())
                 .withMinute(time.getMinute())
@@ -415,6 +524,42 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             nextRun = nextRun.plusDays(1);
         }
         return Duration.between(now, nextRun).toMillis();
+    }
+
+    private long calculateDelayForMonthlyRegulars() {
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime nextRun = next28thNine(now);
+        return Duration.between(now, nextRun).toMillis();
+    }
+
+    private LocalDateTime next28thNine(LocalDateTime now) {
+        LocalDateTime candidate = now.withDayOfMonth(28)
+                .withHour(9)
+                .withMinute(0)
+                .withSecond(0)
+                .withNano(0);
+        if (!candidate.isAfter(now)) {
+            candidate = candidate.plusMonths(1).withDayOfMonth(28);
+        }
+        return candidate.withHour(9).withMinute(0).withSecond(0).withNano(0);
+    }
+
+    private void runRegularsRollup() {
+        try {
+            List<String> snapshot;
+            synchronized (regulars) {
+                snapshot = new ArrayList<>(regulars);
+            }
+
+            if (!snapshot.isEmpty()) {
+                synchronized (todos) {
+                    todos.addAll(snapshot);
+                    saveTodos();
+                }
+            }
+        } finally {
+            scheduleNextRegularsRollup();
+        }
     }
 
     private void runBroadcast(long chatId) {
@@ -437,7 +582,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             for (String username : config.usernames) {
                 Long recipientChatId = usersByUsername.get(username);
                 if (recipientChatId != null) {
-                    send(recipientChatId, text.toString(), menuKeyboard());
+                    send(recipientChatId, text.toString(), mainMenuKeyboard());
                 }
             }
         } finally {
@@ -461,7 +606,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         return "Пользователи рассылки:\n" + String.join("\n", formatUsernames(config.usernames));
     }
 
-    private ReplyKeyboardMarkup menuKeyboard() {
+    private ReplyKeyboardMarkup mainMenuKeyboard() {
         KeyboardRow firstRow = new KeyboardRow();
         firstRow.add(new KeyboardButton(ADD_BUTTON));
 
@@ -469,7 +614,26 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         secondRow.add(new KeyboardButton(LIST_BUTTON));
 
         KeyboardRow thirdRow = new KeyboardRow();
-        thirdRow.add(new KeyboardButton(BROADCAST_BUTTON));
+        thirdRow.add(new KeyboardButton(REGULAR_BUTTON));
+
+        KeyboardRow fourthRow = new KeyboardRow();
+        fourthRow.add(new KeyboardButton(BROADCAST_BUTTON));
+
+        ReplyKeyboardMarkup keyboard = new ReplyKeyboardMarkup(List.of(firstRow, secondRow, thirdRow, fourthRow));
+        keyboard.setResizeKeyboard(true);
+        keyboard.setSelective(false);
+        return keyboard;
+    }
+
+    private ReplyKeyboardMarkup regularMenuKeyboard() {
+        KeyboardRow firstRow = new KeyboardRow();
+        firstRow.add(new KeyboardButton("Добавить регулярное дело"));
+
+        KeyboardRow secondRow = new KeyboardRow();
+        secondRow.add(new KeyboardButton("Список регулярных дел"));
+
+        KeyboardRow thirdRow = new KeyboardRow();
+        thirdRow.add(new KeyboardButton(HOME_BUTTON));
 
         ReplyKeyboardMarkup keyboard = new ReplyKeyboardMarkup(List.of(firstRow, secondRow, thirdRow));
         keyboard.setResizeKeyboard(true);
@@ -492,10 +656,30 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             }
         }
 
+        rows.add(homeRow());
         return new InlineKeyboardMarkup(rows);
     }
 
-    private InlineKeyboardMarkup broadcastKeyboard(long chatId) {
+    private InlineKeyboardMarkup regularTasksKeyboard() {
+        List<InlineKeyboardRow> rows = new ArrayList<>();
+
+        synchronized (regulars) {
+            for (int i = 0; i < regulars.size(); i++) {
+                String regular = regulars.get(i);
+                InlineKeyboardRow row = new InlineKeyboardRow();
+                row.add(InlineKeyboardButton.builder()
+                        .text(deleteButtonLabel(i, regular))
+                        .callbackData("REG:DEL:" + i)
+                        .build());
+                rows.add(row);
+            }
+        }
+
+        rows.add(homeRow());
+        return new InlineKeyboardMarkup(rows);
+    }
+
+    private InlineKeyboardMarkup broadcastMenuKeyboard(long chatId) {
         BroadcastConfig config = getOrCreateBroadcast(chatId);
         List<InlineKeyboardRow> rows = new ArrayList<>();
 
@@ -531,6 +715,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
                 .build());
         rows.add(fourthRow);
 
+        rows.add(homeRow());
         return new InlineKeyboardMarkup(rows);
     }
 
@@ -558,11 +743,21 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             rows.add(row);
         }
 
+        rows.add(homeRow());
         return new InlineKeyboardMarkup(rows);
     }
 
-    private String deleteButtonLabel(int index, String todo) {
-        return "Удалить " + (index + 1) + ": " + shorten(todo, 30);
+    private InlineKeyboardRow homeRow() {
+        InlineKeyboardRow row = new InlineKeyboardRow();
+        row.add(InlineKeyboardButton.builder()
+                .text(HOME_BUTTON)
+                .callbackData("HOME")
+                .build());
+        return row;
+    }
+
+    private String deleteButtonLabel(int index, String text) {
+        return "Удалить " + (index + 1) + ": " + shorten(text, 60);
     }
 
     private String shorten(String text, int maxLength) {
@@ -606,12 +801,14 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         private boolean enabled = false;
         private LocalTime time = LocalTime.of(9, 0);
         private final Set<String> usernames = ConcurrentHashMap.newKeySet();
+        private final Map<String, Long> userChatIds = new ConcurrentHashMap<>();
         private ScheduledFuture<?> scheduledBroadcast;
     }
 
     private enum Mode {
         IDLE,
         ADDING_TODO,
+        ADDING_REGULAR,
         SETTING_BROADCAST_TIME,
         ADDING_BROADCAST_USER
     }
