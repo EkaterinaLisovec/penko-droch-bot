@@ -5,7 +5,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
@@ -44,6 +43,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     private static final String HOME_BUTTON = "Вернуться на главный экран";
     private static final Path TODOS_FILE = Path.of("todos.txt");
     private static final Path REGULARS_FILE = Path.of("regulars.txt");
+    private static final Path REGULARS_SCHEDULE_FILE = Path.of("regulars-schedule.txt");
     private static final Path BROADCASTS_FILE = Path.of("broadcasts.txt");
     private static final Path USERS_FILE = Path.of("users.txt");
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm");
@@ -59,11 +59,14 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         thread.setDaemon(true);
         return thread;
     });
+    private final RegularsConfig regularsConfig = new RegularsConfig();
+    private ScheduledFuture<?> regularsRollupScheduled;
 
     public TodoBot(TelegramClient telegramClient) {
         this.telegramClient = telegramClient;
         loadTodos();
         loadRegulars();
+        loadRegularsSchedule();
         loadUsers();
         loadBroadcasts();
         rescheduleAllBroadcasts();
@@ -116,6 +119,16 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             return;
         }
 
+        if (mode == Mode.SETTING_REGULAR_DAY) {
+            handleRegularDayInput(chatId, text);
+            return;
+        }
+
+        if (mode == Mode.SETTING_REGULAR_TIME) {
+            handleRegularTimeInput(chatId, text);
+            return;
+        }
+
         if (mode == Mode.SETTING_BROADCAST_TIME) {
             handleBroadcastTimeInput(chatId, text);
             return;
@@ -132,7 +145,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         }
 
         if (REGULAR_BUTTON.equals(text)) {
-            send(chatId, buildRegularsText(), regularMenuKeyboard());
+            send(chatId, regularSectionText(), regularMenuKeyboard());
             return;
         }
 
@@ -144,6 +157,11 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
 
         if ("Список регулярных дел".equals(text)) {
             send(chatId, buildRegularsText(), regularTasksKeyboard());
+            return;
+        }
+
+        if ("Настройки регулярных дел".equals(text)) {
+            send(chatId, buildRegularSettingsText(), regularSettingsKeyboard());
             return;
         }
 
@@ -177,6 +195,35 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         synchronized (regulars) {
             regulars.add(regular);
             saveRegulars();
+        }
+    }
+
+    private void handleRegularDayInput(long chatId, String text) {
+        try {
+            int day = Integer.parseInt(text);
+            if (day < 1 || day > 31) {
+                send(chatId, "День должен быть от 1 до 31.", regularSettingsKeyboard());
+                return;
+            }
+            regularsConfig.dayOfMonth = day;
+            chatModes.put(chatId, Mode.IDLE);
+            saveRegularsSchedule();
+            scheduleNextRegularsRollup();
+            send(chatId, "День сохранён: " + day, regularSettingsKeyboard());
+        } catch (NumberFormatException e) {
+            send(chatId, "Нужен номер дня от 1 до 31.", regularSettingsKeyboard());
+        }
+    }
+
+    private void handleRegularTimeInput(long chatId, String text) {
+        try {
+            regularsConfig.time = LocalTime.parse(text, TIME_FORMAT);
+            chatModes.put(chatId, Mode.IDLE);
+            saveRegularsSchedule();
+            scheduleNextRegularsRollup();
+            send(chatId, "Время сохранено: " + regularsConfig.time.format(TIME_FORMAT), regularSettingsKeyboard());
+        } catch (DateTimeParseException e) {
+            send(chatId, "Нужно время в формате HH:MM, например 09:30.", regularSettingsKeyboard());
         }
     }
 
@@ -253,9 +300,9 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             return;
         }
 
-        BroadcastConfig config = getOrCreateBroadcast(chatId);
         switch (data) {
             case "BCAST:TOGGLE" -> {
+                BroadcastConfig config = getOrCreateBroadcast(chatId);
                 config.enabled = !config.enabled;
                 saveBroadcasts();
                 rescheduleBroadcast(chatId);
@@ -271,11 +318,20 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             }
             case "BCAST:LIST_USERS" -> send(chatId, broadcastUsersText(chatId), broadcastUsersKeyboard(chatId));
             case "BCAST:SHOW" -> send(chatId, broadcastStatusText(chatId), broadcastMenuKeyboard(chatId));
+            case "REG:MENU" -> send(chatId, buildRegularSettingsText(), regularSettingsKeyboard());
             case "REG:ADD" -> {
                 chatModes.put(chatId, Mode.ADDING_REGULAR);
                 send(chatId, "Напиши регулярное дело одним сообщением.", regularMenuKeyboard());
             }
             case "REG:LIST" -> send(chatId, buildRegularsText(), regularTasksKeyboard());
+            case "REG:SET_DAY" -> {
+                chatModes.put(chatId, Mode.SETTING_REGULAR_DAY);
+                send(chatId, "Напиши день месяца от 1 до 31.", regularSettingsKeyboard());
+            }
+            case "REG:SET_TIME" -> {
+                chatModes.put(chatId, Mode.SETTING_REGULAR_TIME);
+                send(chatId, "Напиши время в формате HH:MM.", regularSettingsKeyboard());
+            }
             default -> {
             }
         }
@@ -325,17 +381,33 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
 
     private String buildRegularsText() {
         synchronized (regulars) {
+            StringBuilder builder = new StringBuilder();
+            builder.append("Регулярные дела:\n");
             if (regulars.isEmpty()) {
-                return "Регулярные дела пусты.\n\nОни автоматически будут добавляться в основной список каждый 28-й день месяца в 09:00.";
+                builder.append("Список пуст.\n");
+            } else {
+                for (int i = 0; i < regulars.size(); i++) {
+                    builder.append(i + 1).append(". ").append(regulars.get(i)).append('\n');
+                }
             }
-
-            StringBuilder builder = new StringBuilder("Регулярные дела:\n");
-            for (int i = 0; i < regulars.size(); i++) {
-                builder.append(i + 1).append(". ").append(regulars.get(i)).append('\n');
-            }
-            builder.append('\n').append("Авто-добавление в основной список: каждый 28-й день месяца в 09:00.");
+            builder.append("\nАвтодобавление: каждый ")
+                    .append(regularsConfig.dayOfMonth)
+                    .append(" день месяца в ")
+                    .append(regularsConfig.time.format(TIME_FORMAT));
             return builder.toString();
         }
+    }
+
+    private String buildRegularSettingsText() {
+        return "Настройки регулярных дел:\n"
+                + "День месяца: " + regularsConfig.dayOfMonth + "\n"
+                + "Время: " + regularsConfig.time.format(TIME_FORMAT) + "\n"
+                + "В этот день и время регулярные дела будут добавляться в основной список.";
+    }
+
+    private String regularSectionText() {
+        return "Регулярные дела:\n"
+                + "Здесь можно добавить регулярные дела и открыть отдельные настройки дня и времени их автодобавления.";
     }
 
     private void loadTodos() {
@@ -375,6 +447,37 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             Files.write(REGULARS_FILE, regulars, StandardCharsets.UTF_8);
         } catch (IOException e) {
             throw new RuntimeException("Не смог сохранить регулярные дела", e);
+        }
+    }
+
+    private void loadRegularsSchedule() {
+        if (!Files.exists(REGULARS_SCHEDULE_FILE)) {
+            return;
+        }
+
+        try {
+            for (String line : Files.readAllLines(REGULARS_SCHEDULE_FILE, StandardCharsets.UTF_8)) {
+                if (line.startsWith("day=")) {
+                    regularsConfig.dayOfMonth = Integer.parseInt(line.substring("day=".length()));
+                } else if (line.startsWith("time=")) {
+                    regularsConfig.time = LocalTime.parse(line.substring("time=".length()), TIME_FORMAT);
+                }
+            }
+        } catch (IOException e) {
+            throw new RuntimeException("Не смог прочитать настройки регулярных дел", e);
+        }
+    }
+
+    private void saveRegularsSchedule() {
+        List<String> lines = List.of(
+                "day=" + regularsConfig.dayOfMonth,
+                "time=" + regularsConfig.time.format(TIME_FORMAT)
+        );
+
+        try {
+            Files.write(REGULARS_SCHEDULE_FILE, lines, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new RuntimeException("Не смог сохранить настройки регулярных дел", e);
         }
     }
 
@@ -510,8 +613,11 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     }
 
     private void scheduleNextRegularsRollup() {
+        if (regularsRollupScheduled != null) {
+            regularsRollupScheduled.cancel(false);
+        }
         long delayMillis = calculateDelayForMonthlyRegulars();
-        scheduler.schedule(this::runRegularsRollup, delayMillis, TimeUnit.MILLISECONDS);
+        regularsRollupScheduled = scheduler.schedule(this::runRegularsRollup, delayMillis, TimeUnit.MILLISECONDS);
     }
 
     private long calculateDelayUntilBroadcast(LocalTime time) {
@@ -528,20 +634,27 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
 
     private long calculateDelayForMonthlyRegulars() {
         LocalDateTime now = LocalDateTime.now();
-        LocalDateTime nextRun = next28thNine(now);
+        LocalDateTime nextRun = nextRegularsRun(now);
         return Duration.between(now, nextRun).toMillis();
     }
 
-    private LocalDateTime next28thNine(LocalDateTime now) {
-        LocalDateTime candidate = now.withDayOfMonth(28)
-                .withHour(9)
-                .withMinute(0)
+    private LocalDateTime nextRegularsRun(LocalDateTime now) {
+        int day = Math.min(regularsConfig.dayOfMonth, now.toLocalDate().lengthOfMonth());
+        LocalDateTime candidate = now.withDayOfMonth(day)
+                .withHour(regularsConfig.time.getHour())
+                .withMinute(regularsConfig.time.getMinute())
                 .withSecond(0)
                 .withNano(0);
         if (!candidate.isAfter(now)) {
-            candidate = candidate.plusMonths(1).withDayOfMonth(28);
+            LocalDateTime nextMonth = now.plusMonths(1);
+            int nextDay = Math.min(regularsConfig.dayOfMonth, nextMonth.toLocalDate().lengthOfMonth());
+            candidate = nextMonth.withDayOfMonth(nextDay)
+                    .withHour(regularsConfig.time.getHour())
+                    .withMinute(regularsConfig.time.getMinute())
+                    .withSecond(0)
+                    .withNano(0);
         }
-        return candidate.withHour(9).withMinute(0).withSecond(0).withNano(0);
+        return candidate;
     }
 
     private void runRegularsRollup() {
@@ -633,9 +746,12 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         secondRow.add(new KeyboardButton("Список регулярных дел"));
 
         KeyboardRow thirdRow = new KeyboardRow();
-        thirdRow.add(new KeyboardButton(HOME_BUTTON));
+        thirdRow.add(new KeyboardButton("Настройки регулярных дел"));
 
-        ReplyKeyboardMarkup keyboard = new ReplyKeyboardMarkup(List.of(firstRow, secondRow, thirdRow));
+        KeyboardRow fourthRow = new KeyboardRow();
+        fourthRow.add(new KeyboardButton(HOME_BUTTON));
+
+        ReplyKeyboardMarkup keyboard = new ReplyKeyboardMarkup(List.of(firstRow, secondRow, thirdRow, fourthRow));
         keyboard.setResizeKeyboard(true);
         keyboard.setSelective(false);
         return keyboard;
@@ -738,10 +854,35 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             InlineKeyboardRow row = new InlineKeyboardRow();
             row.add(InlineKeyboardButton.builder()
                     .text("Пусто")
-                    .callbackData("BCAST:SHOW")
+                    .callbackData("BCAST:LIST_USERS")
                     .build());
             rows.add(row);
         }
+
+        rows.add(homeRow());
+        return new InlineKeyboardMarkup(rows);
+    }
+
+    private InlineKeyboardMarkup regularSettingsKeyboard() {
+        List<InlineKeyboardRow> rows = new ArrayList<>();
+
+        InlineKeyboardRow firstRow = new InlineKeyboardRow();
+        firstRow.add(InlineKeyboardButton.builder()
+                .text("День месяца")
+                .callbackData("REG:SET_DAY")
+                .build());
+        firstRow.add(InlineKeyboardButton.builder()
+                .text("Время")
+                .callbackData("REG:SET_TIME")
+                .build());
+        rows.add(firstRow);
+
+        InlineKeyboardRow secondRow = new InlineKeyboardRow();
+        secondRow.add(InlineKeyboardButton.builder()
+                .text("Показать")
+                .callbackData("REG:MENU")
+                .build());
+        rows.add(secondRow);
 
         rows.add(homeRow());
         return new InlineKeyboardMarkup(rows);
@@ -805,10 +946,17 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         private ScheduledFuture<?> scheduledBroadcast;
     }
 
+    private static final class RegularsConfig {
+        private int dayOfMonth = 28;
+        private LocalTime time = LocalTime.of(9, 0);
+    }
+
     private enum Mode {
         IDLE,
         ADDING_TODO,
         ADDING_REGULAR,
+        SETTING_REGULAR_DAY,
+        SETTING_REGULAR_TIME,
         SETTING_BROADCAST_TIME,
         ADDING_BROADCAST_USER
     }
