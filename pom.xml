@@ -14,6 +14,7 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <telegrambots.version>9.5.0</telegrambots.version>
         <postgresql.version>42.7.10</postgresql.version>
+        <vosk.version>0.3.45</vosk.version>
     </properties>
 
     <dependencies>
@@ -31,6 +32,11 @@
             <groupId>org.postgresql</groupId>
             <artifactId>postgresql</artifactId>
             <version>${postgresql.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.alphacephei</groupId>
+            <artifactId>vosk</artifactId>
+            <version>${vosk.version}</version>
         </dependency>
     </dependencies>
 

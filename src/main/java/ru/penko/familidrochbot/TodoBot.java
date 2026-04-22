@@ -1,6 +1,5 @@
 package ru.penko.familidrochbot;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -20,6 +19,8 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -48,6 +49,8 @@ import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.Keyboard
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.KeyboardRow;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
 import org.telegram.telegrambots.meta.generics.TelegramClient;
+import org.vosk.Model;
+import org.vosk.Recognizer;
 
 public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     private static final String ADD_BUTTON = "Добавить дело";
@@ -57,10 +60,13 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     private static final String HOME_BUTTON = "Вернуться на главный экран";
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm");
     private static final Path TEMP_DIR = Path.of("target", "voice");
+    private static final Path DEFAULT_VOSK_MODEL_PATH = Path.of("target", "vosk-model-small-ru-0.22");
+    private static final String DEFAULT_VOSK_MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip";
 
     private final TelegramClient telegramClient;
     private final String botToken;
     private final HttpClient httpClient = HttpClient.newHttpClient();
+    private final Model voskModel;
     private final List<String> todos = Collections.synchronizedList(new ArrayList<>());
     private final List<String> regulars = Collections.synchronizedList(new ArrayList<>());
     private final Map<Long, Mode> chatModes = new ConcurrentHashMap<>();
@@ -77,6 +83,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     public TodoBot(TelegramClient telegramClient, String botToken) {
         this.telegramClient = telegramClient;
         this.botToken = botToken;
+        this.voskModel = loadVoskModel();
         ensureDatabaseSchema();
         loadTodos();
         loadRegulars();
@@ -237,16 +244,11 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             if (reason == null || reason.isBlank()) {
                 reason = e.getClass().getSimpleName();
             }
-            send(chatId, "Не смог распознать голос: " + reason + ". Проверь `OPENAI_API_KEY` и попробуй ещё раз.", mainMenuKeyboard());
+            send(chatId, "Не смог распознать голос: " + reason + ". Проверь модель Vosk и попробуй ещё раз.", mainMenuKeyboard());
         }
     }
 
     private String transcribeVoice(Voice voice) throws Exception {
-        String openAiApiKey = System.getenv("OPENAI_API_KEY");
-        if (openAiApiKey == null || openAiApiKey.isBlank()) {
-            throw new IllegalStateException("Set OPENAI_API_KEY environment variable");
-        }
-
         File telegramFile = telegramClient.execute(GetFile.builder()
                 .fileId(voice.getFileId())
                 .build());
@@ -256,9 +258,9 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
 
         Path downloadedVoice = downloadTelegramVoice(telegramFile.getFilePath());
         try {
-            Path convertedVoice = convertVoiceToWav(downloadedVoice);
+            Path convertedVoice = convertVoiceToPcm(downloadedVoice);
             try {
-                return transcribeWithOpenAI(convertedVoice, openAiApiKey);
+                return transcribeWithVosk(convertedVoice);
             } finally {
                 Files.deleteIfExists(convertedVoice);
             }
@@ -284,9 +286,9 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         return destination;
     }
 
-    private Path convertVoiceToWav(Path sourceFile) throws IOException, InterruptedException {
+    private Path convertVoiceToPcm(Path sourceFile) throws IOException, InterruptedException {
         Files.createDirectories(TEMP_DIR);
-        Path destination = Files.createTempFile(TEMP_DIR, "voice-", ".wav");
+        Path destination = Files.createTempFile(TEMP_DIR, "voice-", ".pcm");
 
         Process process = new ProcessBuilder(
                 "ffmpeg",
@@ -297,6 +299,8 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
                 "16000",
                 "-ac",
                 "1",
+                "-f",
+                "s16le",
                 destination.toAbsolutePath().toString())
                 .redirectErrorStream(true)
                 .start();
@@ -311,54 +315,91 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         return destination;
     }
 
-    private String transcribeWithOpenAI(Path audioFile, String apiKey) throws IOException, InterruptedException {
-        String boundary = "----famili-droch-bot-" + System.nanoTime();
-        byte[] body = buildTranscriptionMultipartBody(boundary, audioFile);
-
-        HttpRequest request = HttpRequest.newBuilder(URI.create("https://api.openai.com/v1/audio/transcriptions"))
-                .header("Authorization", "Bearer " + apiKey)
-                .header("Content-Type", "multipart/form-data; boundary=" + boundary)
-                .POST(HttpRequest.BodyPublishers.ofByteArray(body))
-                .build();
-
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        if (response.statusCode() >= 300) {
-            throw new IOException("OpenAI transcription failed with status " + response.statusCode() + ": " + response.body());
+    private String transcribeWithVosk(Path pcmAudioFile) throws IOException {
+        byte[] audio = Files.readAllBytes(pcmAudioFile);
+        try (Recognizer recognizer = new Recognizer(voskModel, 16000.0f)) {
+            boolean accepted = recognizer.acceptWaveForm(audio, audio.length);
+            String result = accepted ? recognizer.getResult() : recognizer.getFinalResult();
+            String transcript = extractJsonString(result, "text");
+            if (transcript == null || transcript.isBlank()) {
+                throw new IOException("Vosk returned empty transcript");
+            }
+            return transcript.trim();
         }
-
-        String rawBody = response.body().trim();
-        if (!rawBody.startsWith("{")) {
-            return rawBody;
-        }
-
-        String transcript = extractJsonString(rawBody, "text");
-        if (transcript != null && !transcript.isBlank()) {
-            return transcript;
-        }
-
-        throw new IOException("OpenAI returned an unexpected transcription payload: " + rawBody);
     }
 
-    private byte[] buildTranscriptionMultipartBody(String boundary, Path audioFile) throws IOException {
-        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
-        writeFormField(outputStream, boundary, "model", "whisper-1");
-        writeFormField(outputStream, boundary, "response_format", "json");
-
-        outputStream.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
-        outputStream.write(("Content-Disposition: form-data; name=\"file\"; filename=\"" + audioFile.getFileName() + "\"\r\n")
-                .getBytes(StandardCharsets.UTF_8));
-        outputStream.write("Content-Type: audio/ogg\r\n\r\n".getBytes(StandardCharsets.UTF_8));
-        outputStream.write(Files.readAllBytes(audioFile));
-        outputStream.write("\r\n".getBytes(StandardCharsets.UTF_8));
-        outputStream.write(("--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
-        return outputStream.toByteArray();
+    private Model loadVoskModel() {
+        Path modelPath = resolveVoskModelPath();
+        if (Files.notExists(modelPath)) {
+            try {
+                downloadAndUnpackVoskModel(modelPath);
+            } catch (Exception e) {
+                throw new RuntimeException("Не смог загрузить модель Vosk", e);
+            }
+        }
+        try {
+            return new Model(modelPath.toString());
+        } catch (IOException e) {
+            throw new RuntimeException("Не смог открыть модель Vosk", e);
+        }
     }
 
-    private void writeFormField(ByteArrayOutputStream outputStream, String boundary, String name, String value) throws IOException {
-        outputStream.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
-        outputStream.write(("Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n").getBytes(StandardCharsets.UTF_8));
-        outputStream.write(value.getBytes(StandardCharsets.UTF_8));
-        outputStream.write("\r\n".getBytes(StandardCharsets.UTF_8));
+    private Path resolveVoskModelPath() {
+        String configuredPath = System.getenv("VOSK_MODEL_PATH");
+        if (configuredPath != null && !configuredPath.isBlank()) {
+            return Path.of(configuredPath);
+        }
+        return DEFAULT_VOSK_MODEL_PATH;
+    }
+
+    private void downloadAndUnpackVoskModel(Path modelPath) throws IOException, InterruptedException {
+        String modelUrl = firstEnv("VOSK_MODEL_URL", "VOSK_MODEL_DOWNLOAD_URL");
+        if (modelUrl == null || modelUrl.isBlank()) {
+            modelUrl = DEFAULT_VOSK_MODEL_URL;
+        }
+
+        Path targetDirectory = modelPath.getParent();
+        if (targetDirectory == null) {
+            targetDirectory = Path.of(".");
+        }
+        Files.createDirectories(targetDirectory);
+        Path zipFile = Files.createTempFile("vosk-model-", ".zip");
+        try {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(modelUrl))
+                    .GET()
+                    .build();
+            HttpResponse<byte[]> response = httpClient.send(request, HttpResponse.BodyHandlers.ofByteArray());
+            if (response.statusCode() >= 300) {
+                throw new IOException("Vosk model download failed with status " + response.statusCode());
+            }
+
+            Files.write(zipFile, response.body());
+            unpackZip(zipFile, targetDirectory);
+        } finally {
+            Files.deleteIfExists(zipFile);
+        }
+    }
+
+    private void unpackZip(Path zipFile, Path targetDirectory) throws IOException {
+        try (ZipInputStream inputStream = new ZipInputStream(Files.newInputStream(zipFile))) {
+            ZipEntry entry;
+            while ((entry = inputStream.getNextEntry()) != null) {
+                Path outputPath = targetDirectory.resolve(entry.getName()).normalize();
+                if (!outputPath.startsWith(targetDirectory)) {
+                    throw new IOException("Bad zip entry: " + entry.getName());
+                }
+
+                if (entry.isDirectory()) {
+                    Files.createDirectories(outputPath);
+                } else {
+                    Path parent = outputPath.getParent();
+                    if (parent != null) {
+                        Files.createDirectories(parent);
+                    }
+                    Files.copy(inputStream, outputPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
+        }
     }
 
     private String extractJsonString(String json, String fieldName) {
