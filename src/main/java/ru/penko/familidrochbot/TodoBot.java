@@ -233,7 +233,11 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             chatModes.put(chatId, Mode.IDLE);
             send(chatId, "Добавил по голосу: " + text.trim(), mainMenuKeyboard());
         } catch (Exception e) {
-            send(chatId, "Не смог распознать голос. Проверь `OPENAI_API_KEY` и попробуй ещё раз.", mainMenuKeyboard());
+            String reason = e.getMessage();
+            if (reason == null || reason.isBlank()) {
+                reason = e.getClass().getSimpleName();
+            }
+            send(chatId, "Не смог распознать голос: " + reason + ". Проверь `OPENAI_API_KEY` и попробуй ещё раз.", mainMenuKeyboard());
         }
     }
 
@@ -252,7 +256,12 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
 
         Path downloadedVoice = downloadTelegramVoice(telegramFile.getFilePath());
         try {
-            return transcribeWithOpenAI(downloadedVoice, openAiApiKey);
+            Path convertedVoice = convertVoiceToWav(downloadedVoice);
+            try {
+                return transcribeWithOpenAI(convertedVoice, openAiApiKey);
+            } finally {
+                Files.deleteIfExists(convertedVoice);
+            }
         } finally {
             Files.deleteIfExists(downloadedVoice);
         }
@@ -272,6 +281,33 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         }
 
         Files.write(destination, response.body());
+        return destination;
+    }
+
+    private Path convertVoiceToWav(Path sourceFile) throws IOException, InterruptedException {
+        Files.createDirectories(TEMP_DIR);
+        Path destination = Files.createTempFile(TEMP_DIR, "voice-", ".wav");
+
+        Process process = new ProcessBuilder(
+                "ffmpeg",
+                "-y",
+                "-i",
+                sourceFile.toAbsolutePath().toString(),
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                destination.toAbsolutePath().toString())
+                .redirectErrorStream(true)
+                .start();
+
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        int exitCode = process.waitFor();
+        if (exitCode != 0) {
+            Files.deleteIfExists(destination);
+            throw new IOException("ffmpeg conversion failed: " + output.trim());
+        }
+
         return destination;
     }
 
@@ -296,12 +332,16 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         }
 
         String transcript = extractJsonString(rawBody, "text");
-        return transcript != null ? transcript : rawBody;
+        if (transcript != null && !transcript.isBlank()) {
+            return transcript;
+        }
+
+        throw new IOException("OpenAI returned an unexpected transcription payload: " + rawBody);
     }
 
     private byte[] buildTranscriptionMultipartBody(String boundary, Path audioFile) throws IOException {
         ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
-        writeFormField(outputStream, boundary, "model", "gpt-4o-mini-transcribe");
+        writeFormField(outputStream, boundary, "model", "whisper-1");
         writeFormField(outputStream, boundary, "response_format", "json");
 
         outputStream.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
