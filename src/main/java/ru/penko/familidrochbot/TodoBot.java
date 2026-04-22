@@ -666,6 +666,16 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
 
     private DatabaseConnectionInfo parseDatabaseUrl(String databaseUrl) throws URISyntaxException {
         String normalized = databaseUrl.trim();
+        if (!normalized.contains("://") && normalized.contains("@")) {
+            int atIndex = normalized.indexOf('@');
+            int colonIndex = normalized.indexOf(':');
+            if (colonIndex > 0 && colonIndex < atIndex) {
+                String scheme = normalized.substring(0, colonIndex);
+                String rest = normalized.substring(colonIndex + 1);
+                normalized = scheme + "://" + rest;
+            }
+        }
+
         URI uri = new URI(normalized);
         String user = null;
         String password = null;
@@ -681,6 +691,10 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             normalized = "jdbc:postgresql://" + normalized.substring("postgres://".length());
         } else if (normalized.startsWith("postgresql://")) {
             normalized = "jdbc:postgresql://" + normalized.substring("postgresql://".length());
+        } else if (normalized.startsWith("jdbc:postgresql://")) {
+            // already in JDBC form
+        } else if (normalized.startsWith("jdbc:postgres://")) {
+            normalized = "jdbc:postgresql://" + normalized.substring("jdbc:postgres://".length());
         }
         return new DatabaseConnectionInfo(normalized, user, password);
     }
