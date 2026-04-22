@@ -15,10 +15,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.time.LocalDateTime;
+import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import java.util.ArrayList;
@@ -62,6 +65,8 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     private static final Path TEMP_DIR = Path.of("target", "voice");
     private static final Path DEFAULT_VOSK_MODEL_PATH = Path.of("target", "vosk-model-small-ru-0.22");
     private static final String DEFAULT_VOSK_MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip";
+    private static final ZoneId USER_ZONE = ZoneId.of(System.getenv().getOrDefault("BOT_USER_TIME_ZONE", "Asia/Yekaterinburg"));
+    private static final ZoneId SERVER_ZONE = ZoneId.of(System.getenv().getOrDefault("BOT_SERVER_TIME_ZONE", "UTC"));
 
     private final TelegramClient telegramClient;
     private final String botToken;
@@ -85,6 +90,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         this.botToken = botToken;
         this.voskModel = loadVoskModel();
         ensureDatabaseSchema();
+        migrateLegacyTimeSettingsIfNeeded();
         loadTodos();
         loadRegulars();
         loadRegularsSchedule();
@@ -335,6 +341,20 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         }
     }
 
+    private LocalTime toServerTime(LocalTime userTime) {
+        ZonedDateTime userDateTime = userTime.atDate(LocalDate.now(USER_ZONE)).atZone(USER_ZONE);
+        return userDateTime.withZoneSameInstant(SERVER_ZONE).toLocalTime();
+    }
+
+    private LocalTime toUserTime(LocalTime serverTime) {
+        ZonedDateTime serverDateTime = serverTime.atDate(LocalDate.now(SERVER_ZONE)).atZone(SERVER_ZONE);
+        return serverDateTime.withZoneSameInstant(USER_ZONE).toLocalTime();
+    }
+
+    private String describeServerTime(LocalTime serverTime) {
+        return toUserTime(serverTime).format(TIME_FORMAT) + " (сервер: " + serverTime.format(TIME_FORMAT) + ")";
+    }
+
     private Model loadVoskModel() {
         Path modelPath = resolveVoskModelPath();
         if (Files.notExists(modelPath)) {
@@ -501,11 +521,12 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
 
     private void handleRegularTimeInput(long chatId, String text) {
         try {
-            regularsConfig.time = LocalTime.parse(text, TIME_FORMAT);
+            LocalTime userTime = LocalTime.parse(text, TIME_FORMAT);
+            regularsConfig.time = toServerTime(userTime);
             chatModes.put(chatId, Mode.IDLE);
             saveRegularsSchedule();
             scheduleNextRegularsRollup();
-            send(chatId, "Время сохранено: " + regularsConfig.time.format(TIME_FORMAT), regularSettingsKeyboard());
+            send(chatId, "Время сохранено: " + describeServerTime(regularsConfig.time), regularSettingsKeyboard());
         } catch (DateTimeParseException e) {
             send(chatId, "Нужно время в формате HH:MM, например 09:30.", regularSettingsKeyboard());
         }
@@ -514,11 +535,12 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     private void handleBroadcastTimeInput(long chatId, String text) {
         try {
             BroadcastConfig config = getOrCreateBroadcast(chatId);
-            config.time = LocalTime.parse(text, TIME_FORMAT);
+            LocalTime userTime = LocalTime.parse(text, TIME_FORMAT);
+            config.time = toServerTime(userTime);
             chatModes.put(chatId, Mode.IDLE);
             saveBroadcasts();
             rescheduleBroadcast(chatId);
-            send(chatId, "Время рассылки сохранено: " + config.time.format(TIME_FORMAT), broadcastMenuKeyboard(chatId));
+            send(chatId, "Время рассылки сохранено: " + describeServerTime(config.time), broadcastMenuKeyboard(chatId));
         } catch (DateTimeParseException e) {
             send(chatId, "Нужно время в формате HH:MM, например 09:30.", broadcastMenuKeyboard(chatId));
         }
@@ -677,7 +699,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             builder.append("\nАвтодобавление: каждый ")
                     .append(regularsConfig.dayOfMonth)
                     .append(" день месяца в ")
-                    .append(regularsConfig.time.format(TIME_FORMAT));
+                    .append(describeServerTime(regularsConfig.time));
             return builder.toString();
         }
     }
@@ -685,7 +707,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     private String buildRegularSettingsText() {
         return "Настройки регулярных дел:\n"
                 + "День месяца: " + regularsConfig.dayOfMonth + "\n"
-                + "Время: " + regularsConfig.time.format(TIME_FORMAT) + "\n"
+                + "Время: " + describeServerTime(regularsConfig.time) + "\n"
                 + "В этот день и время регулярные дела будут добавляться в основной список.";
     }
 
@@ -735,8 +757,89 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
                         PRIMARY KEY (chat_id, username)
                     )
                     """);
+            statement.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS app_meta (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    )
+                    """);
         } catch (Exception e) {
             throw new RuntimeException("Не смог подготовить базу данных", e);
+        }
+    }
+
+    private void migrateLegacyTimeSettingsIfNeeded() {
+        try (Connection connection = openConnection()) {
+            if (isTimeMigrationDone(connection)) {
+                return;
+            }
+
+            connection.setAutoCommit(false);
+            try (PreparedStatement selectRegularSchedule = connection.prepareStatement("SELECT id, day_of_month, time_value FROM regular_schedule WHERE id = 1");
+                 PreparedStatement upsertRegularSchedule = connection.prepareStatement("""
+                         INSERT INTO regular_schedule (id, day_of_month, time_value)
+                         VALUES (1, ?, ?)
+                         ON CONFLICT (id) DO UPDATE SET
+                             day_of_month = EXCLUDED.day_of_month,
+                             time_value = EXCLUDED.time_value
+                         """);
+                 Statement selectBroadcasts = connection.createStatement();
+                 PreparedStatement updateBroadcast = connection.prepareStatement("""
+                         INSERT INTO broadcasts (chat_id, enabled, time_value)
+                         VALUES (?, ?, ?)
+                         ON CONFLICT (chat_id) DO UPDATE SET
+                             enabled = EXCLUDED.enabled,
+                             time_value = EXCLUDED.time_value
+                         """);
+                 PreparedStatement markMeta = connection.prepareStatement("""
+                         INSERT INTO app_meta (key, value)
+                         VALUES ('time_settings_migrated_to_server', 'true')
+                         ON CONFLICT (key) DO UPDATE SET
+                             value = EXCLUDED.value
+                         """)) {
+
+                try (ResultSet regularSchedule = selectRegularSchedule.executeQuery()) {
+                    if (regularSchedule.next()) {
+                        int dayOfMonth = regularSchedule.getInt("day_of_month");
+                        LocalTime serverTime = toServerTime(LocalTime.parse(regularSchedule.getString("time_value"), TIME_FORMAT));
+                        upsertRegularSchedule.setInt(1, dayOfMonth);
+                        upsertRegularSchedule.setString(2, serverTime.format(TIME_FORMAT));
+                        upsertRegularSchedule.executeUpdate();
+                    }
+                }
+
+                try (ResultSet resultSet = selectBroadcasts.executeQuery("SELECT chat_id, enabled, time_value FROM broadcasts")) {
+                    while (resultSet.next()) {
+                        long chatId = resultSet.getLong("chat_id");
+                        boolean enabled = resultSet.getBoolean("enabled");
+                        LocalTime serverTime = toServerTime(LocalTime.parse(resultSet.getString("time_value"), TIME_FORMAT));
+                        updateBroadcast.setLong(1, chatId);
+                        updateBroadcast.setBoolean(2, enabled);
+                        updateBroadcast.setString(3, serverTime.format(TIME_FORMAT));
+                        updateBroadcast.addBatch();
+                    }
+                    updateBroadcast.executeBatch();
+                }
+
+                markMeta.executeUpdate();
+                connection.commit();
+            } catch (Exception e) {
+                try {
+                    connection.rollback();
+                } catch (Exception rollbackException) {
+                    e.addSuppressed(rollbackException);
+                }
+                throw e;
+            }
+        } catch (Exception e) {
+            throw new RuntimeException("Не смог обновить старые настройки времени", e);
+        }
+    }
+
+    private boolean isTimeMigrationDone(Connection connection) throws Exception {
+        try (PreparedStatement statement = connection.prepareStatement("SELECT value FROM app_meta WHERE key = 'time_settings_migrated_to_server'");
+             ResultSet resultSet = statement.executeQuery()) {
+            return resultSet.next() && "true".equalsIgnoreCase(resultSet.getString("value"));
         }
     }
 
@@ -1079,8 +1182,8 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     }
 
     private long calculateDelayUntilBroadcast(LocalTime time) {
-        LocalDateTime now = LocalDateTime.now();
-        LocalDateTime nextRun = now.withHour(time.getHour())
+        ZonedDateTime now = ZonedDateTime.now(SERVER_ZONE);
+        ZonedDateTime nextRun = now.withHour(time.getHour())
                 .withMinute(time.getMinute())
                 .withSecond(0)
                 .withNano(0);
@@ -1091,20 +1194,20 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     }
 
     private long calculateDelayForMonthlyRegulars() {
-        LocalDateTime now = LocalDateTime.now();
-        LocalDateTime nextRun = nextRegularsRun(now);
+        ZonedDateTime now = ZonedDateTime.now(SERVER_ZONE);
+        ZonedDateTime nextRun = nextRegularsRun(now);
         return Duration.between(now, nextRun).toMillis();
     }
 
-    private LocalDateTime nextRegularsRun(LocalDateTime now) {
+    private ZonedDateTime nextRegularsRun(ZonedDateTime now) {
         int day = Math.min(regularsConfig.dayOfMonth, now.toLocalDate().lengthOfMonth());
-        LocalDateTime candidate = now.withDayOfMonth(day)
+        ZonedDateTime candidate = now.withDayOfMonth(day)
                 .withHour(regularsConfig.time.getHour())
                 .withMinute(regularsConfig.time.getMinute())
                 .withSecond(0)
                 .withNano(0);
         if (!candidate.isAfter(now)) {
-            LocalDateTime nextMonth = now.plusMonths(1);
+            ZonedDateTime nextMonth = now.plusMonths(1);
             int nextDay = Math.min(regularsConfig.dayOfMonth, nextMonth.toLocalDate().lengthOfMonth());
             candidate = nextMonth.withDayOfMonth(nextDay)
                     .withHour(regularsConfig.time.getHour())
@@ -1165,7 +1268,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         BroadcastConfig config = getOrCreateBroadcast(chatId);
         return "Рассылка этого чата:\n"
                 + "Статус: " + (config.enabled ? "включена" : "выключена") + "\n"
-                + "Время: " + config.time.format(TIME_FORMAT) + "\n"
+                + "Время: " + describeServerTime(config.time) + "\n"
                 + "Пользователи: " + (config.usernames.isEmpty() ? "пока нет" : String.join(", ", config.usernames));
     }
 
