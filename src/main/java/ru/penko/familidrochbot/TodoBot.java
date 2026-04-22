@@ -351,8 +351,8 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         return serverDateTime.withZoneSameInstant(USER_ZONE).toLocalTime();
     }
 
-    private String describeServerTime(LocalTime serverTime) {
-        return toUserTime(serverTime).format(TIME_FORMAT) + " (сервер: " + serverTime.format(TIME_FORMAT) + ")";
+    private String describeUserTime(LocalTime serverTime) {
+        return toUserTime(serverTime).format(TIME_FORMAT);
     }
 
     private Model loadVoskModel() {
@@ -526,7 +526,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             chatModes.put(chatId, Mode.IDLE);
             saveRegularsSchedule();
             scheduleNextRegularsRollup();
-            send(chatId, "Время сохранено: " + describeServerTime(regularsConfig.time), regularSettingsKeyboard());
+            send(chatId, "Время сохранено: " + describeUserTime(regularsConfig.time), regularSettingsKeyboard());
         } catch (DateTimeParseException e) {
             send(chatId, "Нужно время в формате HH:MM, например 09:30.", regularSettingsKeyboard());
         }
@@ -540,7 +540,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             chatModes.put(chatId, Mode.IDLE);
             saveBroadcasts();
             rescheduleBroadcast(chatId);
-            send(chatId, "Время рассылки сохранено: " + describeServerTime(config.time), broadcastMenuKeyboard(chatId));
+            send(chatId, "Время рассылки сохранено: " + describeUserTime(config.time), broadcastMenuKeyboard(chatId));
         } catch (DateTimeParseException e) {
             send(chatId, "Нужно время в формате HH:MM, например 09:30.", broadcastMenuKeyboard(chatId));
         }
@@ -699,7 +699,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             builder.append("\nАвтодобавление: каждый ")
                     .append(regularsConfig.dayOfMonth)
                     .append(" день месяца в ")
-                    .append(describeServerTime(regularsConfig.time));
+                    .append(describeUserTime(regularsConfig.time));
             return builder.toString();
         }
     }
@@ -707,7 +707,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     private String buildRegularSettingsText() {
         return "Настройки регулярных дел:\n"
                 + "День месяца: " + regularsConfig.dayOfMonth + "\n"
-                + "Время: " + describeServerTime(regularsConfig.time) + "\n"
+                + "Время: " + describeUserTime(regularsConfig.time) + "\n"
                 + "В этот день и время регулярные дела будут добавляться в основной список.";
     }
 
@@ -1268,7 +1268,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         BroadcastConfig config = getOrCreateBroadcast(chatId);
         return "Рассылка этого чата:\n"
                 + "Статус: " + (config.enabled ? "включена" : "выключена") + "\n"
-                + "Время: " + describeServerTime(config.time) + "\n"
+                + "Время: " + describeUserTime(config.time) + "\n"
                 + "Пользователи: " + (config.usernames.isEmpty() ? "пока нет" : String.join(", ", config.usernames));
     }
 
@@ -1522,3 +1522,5 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         ADDING_BROADCAST_USER
     }
 }
+
+
