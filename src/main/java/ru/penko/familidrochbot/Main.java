@@ -11,7 +11,7 @@ public class Main {
         }
 
         try (TelegramBotsLongPollingApplication app = new TelegramBotsLongPollingApplication()) {
-            app.registerBot(botToken, new TodoBot(new OkHttpTelegramClient(botToken)));
+            app.registerBot(botToken, new TodoBot(new OkHttpTelegramClient(botToken), botToken));
             System.out.println("Bot started");
             Thread.currentThread().join();
         } catch (Exception e) {

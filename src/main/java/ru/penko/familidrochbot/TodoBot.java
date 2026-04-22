@@ -1,12 +1,20 @@
 package ru.penko.familidrochbot;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -24,10 +32,13 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import org.telegram.telegrambots.longpolling.util.LongPollingSingleThreadUpdateConsumer;
 import org.telegram.telegrambots.meta.api.methods.AnswerCallbackQuery;
+import org.telegram.telegrambots.meta.api.methods.GetFile;
 import org.telegram.telegrambots.meta.api.methods.send.SendMessage;
+import org.telegram.telegrambots.meta.api.objects.File;
 import org.telegram.telegrambots.meta.api.objects.CallbackQuery;
 import org.telegram.telegrambots.meta.api.objects.Update;
 import org.telegram.telegrambots.meta.api.objects.message.Message;
+import org.telegram.telegrambots.meta.api.objects.Voice;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.ReplyKeyboard;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.ReplyKeyboardMarkup;
@@ -45,8 +56,11 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     private static final String BROADCAST_BUTTON = "Рассылка";
     private static final String HOME_BUTTON = "Вернуться на главный экран";
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm");
+    private static final Path TEMP_DIR = Path.of("target", "voice");
 
     private final TelegramClient telegramClient;
+    private final String botToken;
+    private final HttpClient httpClient = HttpClient.newHttpClient();
     private final List<String> todos = Collections.synchronizedList(new ArrayList<>());
     private final List<String> regulars = Collections.synchronizedList(new ArrayList<>());
     private final Map<Long, Mode> chatModes = new ConcurrentHashMap<>();
@@ -60,8 +74,9 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     private final RegularsConfig regularsConfig = new RegularsConfig();
     private ScheduledFuture<?> regularsRollupScheduled;
 
-    public TodoBot(TelegramClient telegramClient) {
+    public TodoBot(TelegramClient telegramClient, String botToken) {
         this.telegramClient = telegramClient;
+        this.botToken = botToken;
         ensureDatabaseSchema();
         loadTodos();
         loadRegulars();
@@ -79,14 +94,24 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             return;
         }
 
-        if (!update.hasMessage() || !update.getMessage().hasText()) {
+        if (!update.hasMessage()) {
             return;
         }
 
         Message message = update.getMessage();
         long chatId = message.getChatId();
-        String text = message.getText().trim();
         Mode mode = chatModes.getOrDefault(chatId, Mode.IDLE);
+
+        if (message.hasVoice()) {
+            handleVoiceMessage(message, mode);
+            return;
+        }
+
+        if (!message.hasText()) {
+            return;
+        }
+
+        String text = message.getText().trim();
 
         if (chatId > 0 && message.getFrom() != null && message.getFrom().getUserName() != null && !message.getFrom().getUserName().isBlank()) {
             registerPrivateUser(message.getFrom().getUserName(), chatId);
@@ -188,6 +213,178 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             todos.add(todo);
             saveTodos();
         }
+    }
+
+    private void handleVoiceMessage(Message message, Mode mode) {
+        long chatId = message.getChatId();
+        if (mode != Mode.ADDING_TODO) {
+            send(chatId, "Сначала нажми «Добавить дело», потом пришли голосом.", mainMenuKeyboard());
+            return;
+        }
+
+        try {
+            String text = transcribeVoice(message.getVoice());
+            if (text == null || text.isBlank()) {
+                send(chatId, "Не смог распознать голос. Попробуй ещё раз.", mainMenuKeyboard());
+                return;
+            }
+
+            addTodo(text.trim());
+            chatModes.put(chatId, Mode.IDLE);
+            send(chatId, "Добавил по голосу: " + text.trim(), mainMenuKeyboard());
+        } catch (Exception e) {
+            send(chatId, "Не смог распознать голос. Проверь `OPENAI_API_KEY` и попробуй ещё раз.", mainMenuKeyboard());
+        }
+    }
+
+    private String transcribeVoice(Voice voice) throws Exception {
+        String openAiApiKey = System.getenv("OPENAI_API_KEY");
+        if (openAiApiKey == null || openAiApiKey.isBlank()) {
+            throw new IllegalStateException("Set OPENAI_API_KEY environment variable");
+        }
+
+        File telegramFile = telegramClient.execute(GetFile.builder()
+                .fileId(voice.getFileId())
+                .build());
+        if (telegramFile.getFilePath() == null || telegramFile.getFilePath().isBlank()) {
+            throw new IllegalStateException("Telegram did not return voice file path");
+        }
+
+        Path downloadedVoice = downloadTelegramVoice(telegramFile.getFilePath());
+        try {
+            return transcribeWithOpenAI(downloadedVoice, openAiApiKey);
+        } finally {
+            Files.deleteIfExists(downloadedVoice);
+        }
+    }
+
+    private Path downloadTelegramVoice(String filePath) throws IOException, InterruptedException {
+        Files.createDirectories(TEMP_DIR);
+        Path destination = Files.createTempFile(TEMP_DIR, "voice-", ".ogg");
+        String telegramFileUrl = "https://api.telegram.org/file/bot" + botToken + "/" + filePath;
+
+        HttpRequest request = HttpRequest.newBuilder(URI.create(telegramFileUrl))
+                .GET()
+                .build();
+        HttpResponse<byte[]> response = httpClient.send(request, HttpResponse.BodyHandlers.ofByteArray());
+        if (response.statusCode() >= 300) {
+            throw new IOException("Telegram file download failed with status " + response.statusCode());
+        }
+
+        Files.write(destination, response.body());
+        return destination;
+    }
+
+    private String transcribeWithOpenAI(Path audioFile, String apiKey) throws IOException, InterruptedException {
+        String boundary = "----famili-droch-bot-" + System.nanoTime();
+        byte[] body = buildTranscriptionMultipartBody(boundary, audioFile);
+
+        HttpRequest request = HttpRequest.newBuilder(URI.create("https://api.openai.com/v1/audio/transcriptions"))
+                .header("Authorization", "Bearer " + apiKey)
+                .header("Content-Type", "multipart/form-data; boundary=" + boundary)
+                .POST(HttpRequest.BodyPublishers.ofByteArray(body))
+                .build();
+
+        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (response.statusCode() >= 300) {
+            throw new IOException("OpenAI transcription failed with status " + response.statusCode() + ": " + response.body());
+        }
+
+        String rawBody = response.body().trim();
+        if (!rawBody.startsWith("{")) {
+            return rawBody;
+        }
+
+        String transcript = extractJsonString(rawBody, "text");
+        return transcript != null ? transcript : rawBody;
+    }
+
+    private byte[] buildTranscriptionMultipartBody(String boundary, Path audioFile) throws IOException {
+        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+        writeFormField(outputStream, boundary, "model", "gpt-4o-mini-transcribe");
+        writeFormField(outputStream, boundary, "response_format", "json");
+
+        outputStream.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+        outputStream.write(("Content-Disposition: form-data; name=\"file\"; filename=\"" + audioFile.getFileName() + "\"\r\n")
+                .getBytes(StandardCharsets.UTF_8));
+        outputStream.write("Content-Type: audio/ogg\r\n\r\n".getBytes(StandardCharsets.UTF_8));
+        outputStream.write(Files.readAllBytes(audioFile));
+        outputStream.write("\r\n".getBytes(StandardCharsets.UTF_8));
+        outputStream.write(("--" + boundary + "--\r\n").getBytes(StandardCharsets.UTF_8));
+        return outputStream.toByteArray();
+    }
+
+    private void writeFormField(ByteArrayOutputStream outputStream, String boundary, String name, String value) throws IOException {
+        outputStream.write(("--" + boundary + "\r\n").getBytes(StandardCharsets.UTF_8));
+        outputStream.write(("Content-Disposition: form-data; name=\"" + name + "\"\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+        outputStream.write(value.getBytes(StandardCharsets.UTF_8));
+        outputStream.write("\r\n".getBytes(StandardCharsets.UTF_8));
+    }
+
+    private String extractJsonString(String json, String fieldName) {
+        String needle = "\"" + fieldName + "\"";
+        int fieldIndex = json.indexOf(needle);
+        if (fieldIndex < 0) {
+            return null;
+        }
+
+        int colonIndex = json.indexOf(':', fieldIndex + needle.length());
+        if (colonIndex < 0) {
+            return null;
+        }
+
+        int startQuote = json.indexOf('"', colonIndex + 1);
+        if (startQuote < 0) {
+            return null;
+        }
+
+        StringBuilder value = new StringBuilder();
+        boolean escaped = false;
+        for (int i = startQuote + 1; i < json.length(); i++) {
+            char current = json.charAt(i);
+            if (escaped) {
+                value.append(unescapeJsonChar(current, json, i));
+                if (current == 'u' && i + 4 < json.length()) {
+                    i += 4;
+                }
+                escaped = false;
+                continue;
+            }
+
+            if (current == '\\') {
+                escaped = true;
+                continue;
+            }
+
+            if (current == '"') {
+                return value.toString();
+            }
+
+            value.append(current);
+        }
+
+        return null;
+    }
+
+    private String unescapeJsonChar(char current, String json, int index) {
+        return switch (current) {
+            case '"' -> "\"";
+            case '\\' -> "\\";
+            case '/' -> "/";
+            case 'b' -> "\b";
+            case 'f' -> "\f";
+            case 'n' -> "\n";
+            case 'r' -> "\r";
+            case 't' -> "\t";
+            case 'u' -> {
+                if (index + 4 < json.length()) {
+                    String hex = json.substring(index + 1, index + 5);
+                    yield String.valueOf((char) Integer.parseInt(hex, 16));
+                }
+                yield "u";
+            }
+            default -> String.valueOf(current);
+        };
     }
 
     private void addRegular(String regular) {
