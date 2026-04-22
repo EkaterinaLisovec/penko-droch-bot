@@ -1,9 +1,12 @@
 package ru.penko.familidrochbot;
 
-import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -41,11 +44,6 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     private static final String REGULAR_BUTTON = "Регулярные дела";
     private static final String BROADCAST_BUTTON = "Рассылка";
     private static final String HOME_BUTTON = "Вернуться на главный экран";
-    private static final Path TODOS_FILE = Path.of("todos.txt");
-    private static final Path REGULARS_FILE = Path.of("regulars.txt");
-    private static final Path REGULARS_SCHEDULE_FILE = Path.of("regulars-schedule.txt");
-    private static final Path BROADCASTS_FILE = Path.of("broadcasts.txt");
-    private static final Path USERS_FILE = Path.of("users.txt");
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm");
 
     private final TelegramClient telegramClient;
@@ -64,6 +62,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
 
     public TodoBot(TelegramClient telegramClient) {
         this.telegramClient = telegramClient;
+        ensureDatabaseSchema();
         loadTodos();
         loadRegulars();
         loadRegularsSchedule();
@@ -410,176 +409,336 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
                 + "Здесь можно добавить регулярные дела и открыть отдельные настройки дня и времени их автодобавления.";
     }
 
-    private void loadTodos() {
-        if (!Files.exists(TODOS_FILE)) {
-            return;
+    private void ensureDatabaseSchema() {
+        try (Connection connection = openConnection(); Statement statement = connection.createStatement()) {
+            statement.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS todos (
+                        position INTEGER PRIMARY KEY,
+                        text TEXT NOT NULL
+                    )
+                    """);
+            statement.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS regulars (
+                        position INTEGER PRIMARY KEY,
+                        text TEXT NOT NULL
+                    )
+                    """);
+            statement.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS regular_schedule (
+                        id INTEGER PRIMARY KEY,
+                        day_of_month INTEGER NOT NULL,
+                        time_value VARCHAR(5) NOT NULL
+                    )
+                    """);
+            statement.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS users (
+                        username TEXT PRIMARY KEY,
+                        chat_id BIGINT NOT NULL
+                    )
+                    """);
+            statement.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS broadcasts (
+                        chat_id BIGINT PRIMARY KEY,
+                        enabled BOOLEAN NOT NULL,
+                        time_value VARCHAR(5) NOT NULL
+                    )
+                    """);
+            statement.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS broadcast_users (
+                        chat_id BIGINT NOT NULL,
+                        username TEXT NOT NULL,
+                        PRIMARY KEY (chat_id, username)
+                    )
+                    """);
+        } catch (Exception e) {
+            throw new RuntimeException("Не смог подготовить базу данных", e);
         }
+    }
 
-        try {
-            todos.addAll(Files.readAllLines(TODOS_FILE, StandardCharsets.UTF_8));
-        } catch (IOException e) {
-            throw new RuntimeException("Не смог прочитать файл со списком дел", e);
+    private void loadTodos() {
+        synchronized (todos) {
+            todos.clear();
+            try (Connection connection = openConnection();
+                 PreparedStatement statement = connection.prepareStatement("SELECT text FROM todos ORDER BY position");
+                 ResultSet resultSet = statement.executeQuery()) {
+                while (resultSet.next()) {
+                    todos.add(resultSet.getString("text"));
+                }
+            } catch (Exception e) {
+                throw new RuntimeException("Не смог прочитать список дел из базы", e);
+            }
         }
     }
 
     private void saveTodos() {
-        try {
-            Files.write(TODOS_FILE, todos, StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            throw new RuntimeException("Не смог сохранить список дел", e);
+        synchronized (todos) {
+            try (Connection connection = openConnection()) {
+                connection.setAutoCommit(false);
+                try (Statement deleteStatement = connection.createStatement()) {
+                    deleteStatement.executeUpdate("DELETE FROM todos");
+                }
+                try (PreparedStatement insertStatement = connection.prepareStatement("INSERT INTO todos (position, text) VALUES (?, ?)")) {
+                    for (int i = 0; i < todos.size(); i++) {
+                        insertStatement.setInt(1, i);
+                        insertStatement.setString(2, todos.get(i));
+                        insertStatement.addBatch();
+                    }
+                    insertStatement.executeBatch();
+                }
+                connection.commit();
+            } catch (Exception e) {
+                throw new RuntimeException("Не смог сохранить список дел в базу", e);
+            }
         }
     }
 
     private void loadRegulars() {
-        if (!Files.exists(REGULARS_FILE)) {
-            return;
-        }
-
-        try {
-            regulars.addAll(Files.readAllLines(REGULARS_FILE, StandardCharsets.UTF_8));
-        } catch (IOException e) {
-            throw new RuntimeException("Не смог прочитать файл регулярных дел", e);
+        synchronized (regulars) {
+            regulars.clear();
+            try (Connection connection = openConnection();
+                 PreparedStatement statement = connection.prepareStatement("SELECT text FROM regulars ORDER BY position");
+                 ResultSet resultSet = statement.executeQuery()) {
+                while (resultSet.next()) {
+                    regulars.add(resultSet.getString("text"));
+                }
+            } catch (Exception e) {
+                throw new RuntimeException("Не смог прочитать регулярные дела из базы", e);
+            }
         }
     }
 
     private void saveRegulars() {
-        try {
-            Files.write(REGULARS_FILE, regulars, StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            throw new RuntimeException("Не смог сохранить регулярные дела", e);
+        synchronized (regulars) {
+            try (Connection connection = openConnection()) {
+                connection.setAutoCommit(false);
+                try (Statement deleteStatement = connection.createStatement()) {
+                    deleteStatement.executeUpdate("DELETE FROM regulars");
+                }
+                try (PreparedStatement insertStatement = connection.prepareStatement("INSERT INTO regulars (position, text) VALUES (?, ?)")) {
+                    for (int i = 0; i < regulars.size(); i++) {
+                        insertStatement.setInt(1, i);
+                        insertStatement.setString(2, regulars.get(i));
+                        insertStatement.addBatch();
+                    }
+                    insertStatement.executeBatch();
+                }
+                connection.commit();
+            } catch (Exception e) {
+                throw new RuntimeException("Не смог сохранить регулярные дела в базу", e);
+            }
         }
     }
 
     private void loadRegularsSchedule() {
-        if (!Files.exists(REGULARS_SCHEDULE_FILE)) {
-            return;
-        }
-
-        try {
-            for (String line : Files.readAllLines(REGULARS_SCHEDULE_FILE, StandardCharsets.UTF_8)) {
-                if (line.startsWith("day=")) {
-                    regularsConfig.dayOfMonth = Integer.parseInt(line.substring("day=".length()));
-                } else if (line.startsWith("time=")) {
-                    regularsConfig.time = LocalTime.parse(line.substring("time=".length()), TIME_FORMAT);
-                }
+        try (Connection connection = openConnection();
+             PreparedStatement statement = connection.prepareStatement("SELECT day_of_month, time_value FROM regular_schedule WHERE id = 1");
+             ResultSet resultSet = statement.executeQuery()) {
+            if (resultSet.next()) {
+                regularsConfig.dayOfMonth = resultSet.getInt("day_of_month");
+                regularsConfig.time = LocalTime.parse(resultSet.getString("time_value"), TIME_FORMAT);
             }
-        } catch (IOException e) {
-            throw new RuntimeException("Не смог прочитать настройки регулярных дел", e);
+        } catch (Exception e) {
+            throw new RuntimeException("Не смог прочитать настройки регулярных дел из базы", e);
         }
     }
 
     private void saveRegularsSchedule() {
-        List<String> lines = List.of(
-                "day=" + regularsConfig.dayOfMonth,
-                "time=" + regularsConfig.time.format(TIME_FORMAT)
-        );
-
-        try {
-            Files.write(REGULARS_SCHEDULE_FILE, lines, StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            throw new RuntimeException("Не смог сохранить настройки регулярных дел", e);
+        try (Connection connection = openConnection();
+             PreparedStatement statement = connection.prepareStatement("""
+                     INSERT INTO regular_schedule (id, day_of_month, time_value)
+                     VALUES (1, ?, ?)
+                     ON CONFLICT (id) DO UPDATE SET
+                         day_of_month = EXCLUDED.day_of_month,
+                         time_value = EXCLUDED.time_value
+                     """)) {
+            statement.setInt(1, regularsConfig.dayOfMonth);
+            statement.setString(2, regularsConfig.time.format(TIME_FORMAT));
+            statement.executeUpdate();
+        } catch (Exception e) {
+            throw new RuntimeException("Не смог сохранить настройки регулярных дел в базу", e);
         }
     }
 
     private void loadUsers() {
-        if (!Files.exists(USERS_FILE)) {
-            return;
-        }
-
-        try {
-            for (String line : Files.readAllLines(USERS_FILE, StandardCharsets.UTF_8)) {
-                if (line.isBlank()) {
-                    continue;
-                }
-                String[] parts = line.split("=", 2);
-                if (parts.length == 2) {
-                    usersByUsername.put(normalizeUsername(parts[0]), Long.parseLong(parts[1]));
-                }
+        usersByUsername.clear();
+        try (Connection connection = openConnection();
+             PreparedStatement statement = connection.prepareStatement("SELECT username, chat_id FROM users");
+             ResultSet resultSet = statement.executeQuery()) {
+            while (resultSet.next()) {
+                usersByUsername.put(normalizeUsername(resultSet.getString("username")), resultSet.getLong("chat_id"));
             }
-        } catch (IOException e) {
-            throw new RuntimeException("Не смог прочитать файл пользователей", e);
+        } catch (Exception e) {
+            throw new RuntimeException("Не смог прочитать пользователей из базы", e);
         }
     }
 
     private void saveUsers() {
-        List<String> lines = new ArrayList<>();
-        for (Map.Entry<String, Long> entry : usersByUsername.entrySet()) {
-            lines.add(entry.getKey() + "=" + entry.getValue());
-        }
-
-        try {
-            Files.write(USERS_FILE, lines, StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            throw new RuntimeException("Не смог сохранить файл пользователей", e);
+        try (Connection connection = openConnection()) {
+            connection.setAutoCommit(false);
+            try (Statement deleteStatement = connection.createStatement()) {
+                deleteStatement.executeUpdate("DELETE FROM users");
+            }
+            try (PreparedStatement insertStatement = connection.prepareStatement("INSERT INTO users (username, chat_id) VALUES (?, ?)")) {
+                for (Map.Entry<String, Long> entry : usersByUsername.entrySet()) {
+                    insertStatement.setString(1, entry.getKey());
+                    insertStatement.setLong(2, entry.getValue());
+                    insertStatement.addBatch();
+                }
+                insertStatement.executeBatch();
+            }
+            connection.commit();
+        } catch (Exception e) {
+            throw new RuntimeException("Не смог сохранить пользователей в базу", e);
         }
     }
 
     private void loadBroadcasts() {
-        if (!Files.exists(BROADCASTS_FILE)) {
-            return;
+        broadcasts.clear();
+        try (Connection connection = openConnection();
+             PreparedStatement statement = connection.prepareStatement("SELECT chat_id, enabled, time_value FROM broadcasts");
+             ResultSet resultSet = statement.executeQuery()) {
+            while (resultSet.next()) {
+                BroadcastConfig config = new BroadcastConfig();
+                config.enabled = resultSet.getBoolean("enabled");
+                config.time = LocalTime.parse(resultSet.getString("time_value"), TIME_FORMAT);
+                broadcasts.put(resultSet.getLong("chat_id"), config);
+            }
+        } catch (Exception e) {
+            throw new RuntimeException("Не смог прочитать настройки рассылки из базы", e);
         }
 
-        try {
-            List<String> lines = Files.readAllLines(BROADCASTS_FILE, StandardCharsets.UTF_8);
-            BroadcastConfig current = null;
-            Long currentChatId = null;
-
-            for (String line : lines) {
-                if (line.isBlank()) {
-                    if (currentChatId != null && current != null) {
-                        broadcasts.put(currentChatId, current);
-                    }
-                    current = null;
-                    currentChatId = null;
-                    continue;
-                }
-
-                if (line.startsWith("chat=")) {
-                    if (currentChatId != null && current != null) {
-                        broadcasts.put(currentChatId, current);
-                    }
-                    currentChatId = Long.parseLong(line.substring("chat=".length()));
-                    current = new BroadcastConfig();
-                } else if (current != null && line.startsWith("enabled=")) {
-                    current.enabled = Boolean.parseBoolean(line.substring("enabled=".length()));
-                } else if (current != null && line.startsWith("time=")) {
-                    current.time = LocalTime.parse(line.substring("time=".length()), TIME_FORMAT);
-                } else if (current != null && line.startsWith("users=")) {
-                    String raw = line.substring("users=".length());
-                    if (!raw.isBlank()) {
-                        for (String username : raw.split(",")) {
-                            String normalized = normalizeUsername(username);
-                            if (!normalized.isBlank()) {
-                                current.usernames.add(normalized);
-                            }
-                        }
-                    }
+        try (Connection connection = openConnection();
+             PreparedStatement statement = connection.prepareStatement("SELECT chat_id, username FROM broadcast_users");
+             ResultSet resultSet = statement.executeQuery()) {
+            while (resultSet.next()) {
+                long chatId = resultSet.getLong("chat_id");
+                String username = normalizeUsername(resultSet.getString("username"));
+                BroadcastConfig config = broadcasts.get(chatId);
+                if (config != null && !username.isBlank()) {
+                    config.usernames.add(username);
                 }
             }
+        } catch (Exception e) {
+            throw new RuntimeException("Не смог прочитать получателей рассылки из базы", e);
+        }
 
-            if (currentChatId != null && current != null) {
-                broadcasts.put(currentChatId, current);
+        rehydrateBroadcastRecipients();
+    }
+
+    private void rehydrateBroadcastRecipients() {
+        for (BroadcastConfig config : broadcasts.values()) {
+            config.userChatIds.clear();
+            for (String username : config.usernames) {
+                Long chatId = usersByUsername.get(username);
+                if (chatId != null) {
+                    config.userChatIds.put(username, chatId);
+                }
             }
-        } catch (IOException e) {
-            throw new RuntimeException("Не смог прочитать настройки рассылки", e);
+        }
+    }
+
+    private Connection openConnection() throws Exception {
+        String explicitJdbcUrl = System.getenv("JDBC_DATABASE_URL");
+        if (explicitJdbcUrl != null && !explicitJdbcUrl.isBlank()) {
+            return DriverManager.getConnection(explicitJdbcUrl);
+        }
+
+        String databaseUrl = System.getenv("DATABASE_URL");
+        if (databaseUrl != null && !databaseUrl.isBlank()) {
+            DatabaseConnectionInfo info = parseDatabaseUrl(databaseUrl);
+            if (info.user != null && info.password != null) {
+                return DriverManager.getConnection(info.jdbcUrl, info.user, info.password);
+            }
+            return DriverManager.getConnection(info.jdbcUrl);
+        }
+
+        String host = firstEnv("PGHOST", "POSTGRES_HOST");
+        String port = firstEnv("PGPORT", "POSTGRES_PORT");
+        String database = firstEnv("PGDATABASE", "POSTGRES_DB");
+        String user = firstEnv("PGUSER", "POSTGRES_USER");
+        String password = firstEnv("PGPASSWORD", "POSTGRES_PASSWORD");
+        if (host == null || port == null || database == null || user == null || password == null) {
+            throw new IllegalStateException("Set Railway Postgres environment variables");
+        }
+        String jdbcUrl = "jdbc:postgresql://" + host + ":" + port + "/" + database;
+        return DriverManager.getConnection(jdbcUrl, user, password);
+    }
+
+    private DatabaseConnectionInfo parseDatabaseUrl(String databaseUrl) throws URISyntaxException {
+        String normalized = databaseUrl.trim();
+        URI uri = new URI(normalized);
+        String user = null;
+        String password = null;
+        if (uri.getUserInfo() != null) {
+            String[] parts = uri.getUserInfo().split(":", 2);
+            user = parts[0];
+            if (parts.length == 2) {
+                password = parts[1];
+            }
+        }
+
+        if (normalized.startsWith("postgres://")) {
+            normalized = "jdbc:postgresql://" + normalized.substring("postgres://".length());
+        } else if (normalized.startsWith("postgresql://")) {
+            normalized = "jdbc:postgresql://" + normalized.substring("postgresql://".length());
+        }
+        return new DatabaseConnectionInfo(normalized, user, password);
+    }
+
+    private String firstEnv(String primary, String fallback) {
+        String value = System.getenv(primary);
+        if (value != null && !value.isBlank()) {
+            return value;
+        }
+        value = System.getenv(fallback);
+        if (value != null && !value.isBlank()) {
+            return value;
+        }
+        return null;
+    }
+
+    private static final class DatabaseConnectionInfo {
+        private final String jdbcUrl;
+        private final String user;
+        private final String password;
+
+        private DatabaseConnectionInfo(String jdbcUrl, String user, String password) {
+            this.jdbcUrl = jdbcUrl;
+            this.user = user;
+            this.password = password;
         }
     }
 
     private void saveBroadcasts() {
-        List<String> lines = new ArrayList<>();
-        for (Map.Entry<Long, BroadcastConfig> entry : broadcasts.entrySet()) {
-            BroadcastConfig config = entry.getValue();
-            lines.add("chat=" + entry.getKey());
-            lines.add("enabled=" + config.enabled);
-            lines.add("time=" + config.time.format(TIME_FORMAT));
-            lines.add("users=" + String.join(",", config.usernames));
-            lines.add("");
-        }
+        try (Connection connection = openConnection()) {
+            connection.setAutoCommit(false);
+            try (Statement deleteBroadcastUsers = connection.createStatement()) {
+                deleteBroadcastUsers.executeUpdate("DELETE FROM broadcast_users");
+            }
+            try (Statement deleteBroadcasts = connection.createStatement()) {
+                deleteBroadcasts.executeUpdate("DELETE FROM broadcasts");
+            }
+            try (PreparedStatement insertBroadcast = connection.prepareStatement("INSERT INTO broadcasts (chat_id, enabled, time_value) VALUES (?, ?, ?)");
+                 PreparedStatement insertUser = connection.prepareStatement("INSERT INTO broadcast_users (chat_id, username) VALUES (?, ?)")) {
+                for (Map.Entry<Long, BroadcastConfig> entry : broadcasts.entrySet()) {
+                    BroadcastConfig config = entry.getValue();
+                    insertBroadcast.setLong(1, entry.getKey());
+                    insertBroadcast.setBoolean(2, config.enabled);
+                    insertBroadcast.setString(3, config.time.format(TIME_FORMAT));
+                    insertBroadcast.addBatch();
 
-        try {
-            Files.write(BROADCASTS_FILE, lines, StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            throw new RuntimeException("Не смог сохранить настройки рассылки", e);
+                    for (String username : config.usernames) {
+                        insertUser.setLong(1, entry.getKey());
+                        insertUser.setString(2, username);
+                        insertUser.addBatch();
+                    }
+                }
+                insertBroadcast.executeBatch();
+                insertUser.executeBatch();
+            }
+            connection.commit();
+        } catch (Exception e) {
+            throw new RuntimeException("Не смог сохранить настройки рассылки в базу", e);
         }
     }
 
