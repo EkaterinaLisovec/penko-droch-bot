@@ -224,8 +224,8 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
 
     private void handleVoiceMessage(Message message, Mode mode) {
         long chatId = message.getChatId();
-        if (mode != Mode.ADDING_TODO) {
-            send(chatId, "Сначала нажми «Добавить дело», потом пришли голосом.", mainMenuKeyboard());
+        if (mode != Mode.ADDING_TODO && mode != Mode.ADDING_REGULAR) {
+            send(chatId, "Сначала нажми кнопку добавления дела, потом пришли голосом.", mainMenuKeyboard());
             return;
         }
 
@@ -236,9 +236,16 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
                 return;
             }
 
-            addTodo(text.trim());
+            String normalizedText = text.trim();
+            if (mode == Mode.ADDING_REGULAR) {
+                addRegular(normalizedText);
+            } else {
+                addTodo(normalizedText);
+            }
             chatModes.put(chatId, Mode.IDLE);
-            send(chatId, "Добавил по голосу: " + text.trim(), mainMenuKeyboard());
+            send(chatId,
+                    (mode == Mode.ADDING_REGULAR ? "Добавил регулярное дело по голосу: " : "Добавил по голосу: ") + normalizedText,
+                    mode == Mode.ADDING_REGULAR ? regularMenuKeyboard() : mainMenuKeyboard());
         } catch (Exception e) {
             String reason = e.getMessage();
             if (reason == null || reason.isBlank()) {
@@ -598,7 +605,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             case "REG:MENU" -> send(chatId, buildRegularSettingsText(), regularSettingsKeyboard());
             case "REG:ADD" -> {
                 chatModes.put(chatId, Mode.ADDING_REGULAR);
-                send(chatId, "Напиши регулярное дело одним сообщением.", regularMenuKeyboard());
+                send(chatId, "Напиши регулярное дело текстом или пришли голосом.", regularMenuKeyboard());
             }
             case "REG:LIST" -> send(chatId, buildRegularsText(), regularTasksKeyboard());
             case "REG:SET_DAY" -> {
