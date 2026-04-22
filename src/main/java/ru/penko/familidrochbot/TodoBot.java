@@ -65,6 +65,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     private static final Path TEMP_DIR = Path.of("target", "voice");
     private static final Path DEFAULT_VOSK_MODEL_PATH = Path.of("target", "vosk-model-small-ru-0.22");
     private static final String DEFAULT_VOSK_MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip";
+    private static final long GLOBAL_BROADCAST_CHAT_ID = 0L;
     private static final ZoneId USER_ZONE = ZoneId.of(System.getenv().getOrDefault("BOT_USER_TIME_ZONE", "Asia/Yekaterinburg"));
     private static final ZoneId SERVER_ZONE = ZoneId.of(System.getenv().getOrDefault("BOT_SERVER_TIME_ZONE", "UTC"));
 
@@ -982,28 +983,38 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
 
     private void loadBroadcasts() {
         broadcasts.clear();
+        BroadcastConfig globalBroadcast = new BroadcastConfig();
+        broadcasts.put(GLOBAL_BROADCAST_CHAT_ID, globalBroadcast);
+        boolean initializedFromRow = false;
+        boolean needsNormalization = false;
         try (Connection connection = openConnection();
-             PreparedStatement statement = connection.prepareStatement("SELECT chat_id, enabled, time_value FROM broadcasts");
+             PreparedStatement statement = connection.prepareStatement("SELECT chat_id, enabled, time_value FROM broadcasts ORDER BY chat_id");
              ResultSet resultSet = statement.executeQuery()) {
             while (resultSet.next()) {
-                BroadcastConfig config = new BroadcastConfig();
-                config.enabled = resultSet.getBoolean("enabled");
-                config.time = LocalTime.parse(resultSet.getString("time_value"), TIME_FORMAT);
-                broadcasts.put(resultSet.getLong("chat_id"), config);
+                long chatId = resultSet.getLong("chat_id");
+                if (!initializedFromRow || chatId == GLOBAL_BROADCAST_CHAT_ID) {
+                    globalBroadcast.enabled = resultSet.getBoolean("enabled");
+                    globalBroadcast.time = LocalTime.parse(resultSet.getString("time_value"), TIME_FORMAT);
+                    initializedFromRow = true;
+                }
+                if (chatId != GLOBAL_BROADCAST_CHAT_ID) {
+                    needsNormalization = true;
+                }
             }
         } catch (Exception e) {
             throw new RuntimeException("Не смог прочитать настройки рассылки из базы", e);
         }
 
         try (Connection connection = openConnection();
-             PreparedStatement statement = connection.prepareStatement("SELECT chat_id, username FROM broadcast_users");
+             PreparedStatement statement = connection.prepareStatement("SELECT chat_id, username FROM broadcast_users ORDER BY chat_id, username");
              ResultSet resultSet = statement.executeQuery()) {
             while (resultSet.next()) {
-                long chatId = resultSet.getLong("chat_id");
                 String username = normalizeUsername(resultSet.getString("username"));
-                BroadcastConfig config = broadcasts.get(chatId);
-                if (config != null && !username.isBlank()) {
-                    config.usernames.add(username);
+                if (!username.isBlank()) {
+                    globalBroadcast.usernames.add(username);
+                }
+                if (resultSet.getLong("chat_id") != GLOBAL_BROADCAST_CHAT_ID) {
+                    needsNormalization = true;
                 }
             }
         } catch (Exception e) {
@@ -1011,6 +1022,9 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
         }
 
         rehydrateBroadcastRecipients();
+        if (needsNormalization) {
+            saveBroadcasts();
+        }
     }
 
     private void rehydrateBroadcastRecipients() {
@@ -1122,18 +1136,16 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
             }
             try (PreparedStatement insertBroadcast = connection.prepareStatement("INSERT INTO broadcasts (chat_id, enabled, time_value) VALUES (?, ?, ?)");
                  PreparedStatement insertUser = connection.prepareStatement("INSERT INTO broadcast_users (chat_id, username) VALUES (?, ?)")) {
-                for (Map.Entry<Long, BroadcastConfig> entry : broadcasts.entrySet()) {
-                    BroadcastConfig config = entry.getValue();
-                    insertBroadcast.setLong(1, entry.getKey());
-                    insertBroadcast.setBoolean(2, config.enabled);
-                    insertBroadcast.setString(3, config.time.format(TIME_FORMAT));
-                    insertBroadcast.addBatch();
+                BroadcastConfig config = broadcasts.computeIfAbsent(GLOBAL_BROADCAST_CHAT_ID, ignored -> new BroadcastConfig());
+                insertBroadcast.setLong(1, GLOBAL_BROADCAST_CHAT_ID);
+                insertBroadcast.setBoolean(2, config.enabled);
+                insertBroadcast.setString(3, config.time.format(TIME_FORMAT));
+                insertBroadcast.addBatch();
 
-                    for (String username : config.usernames) {
-                        insertUser.setLong(1, entry.getKey());
-                        insertUser.setString(2, username);
-                        insertUser.addBatch();
-                    }
+                for (String username : config.usernames) {
+                    insertUser.setLong(1, GLOBAL_BROADCAST_CHAT_ID);
+                    insertUser.setString(2, username);
+                    insertUser.addBatch();
                 }
                 insertBroadcast.executeBatch();
                 insertUser.executeBatch();
@@ -1145,7 +1157,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     }
 
     private BroadcastConfig getOrCreateBroadcast(long chatId) {
-        return broadcasts.computeIfAbsent(chatId, ignored -> new BroadcastConfig());
+        return broadcasts.computeIfAbsent(GLOBAL_BROADCAST_CHAT_ID, ignored -> new BroadcastConfig());
     }
 
     private void rescheduleAllBroadcasts() {
@@ -1155,7 +1167,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     }
 
     private void rescheduleBroadcast(long chatId) {
-        BroadcastConfig config = broadcasts.get(chatId);
+        BroadcastConfig config = getOrCreateBroadcast(chatId);
         if (config == null) {
             return;
         }
@@ -1238,7 +1250,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
 
     private void runBroadcast(long chatId) {
         try {
-            BroadcastConfig config = broadcasts.get(chatId);
+            BroadcastConfig config = getOrCreateBroadcast(chatId);
             if (config == null || !config.enabled || config.usernames.isEmpty()) {
                 return;
             }
@@ -1266,7 +1278,7 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
 
     private String broadcastStatusText(long chatId) {
         BroadcastConfig config = getOrCreateBroadcast(chatId);
-        return "Рассылка этого чата:\n"
+        return "Общая рассылка:\n"
                 + "Статус: " + (config.enabled ? "включена" : "выключена") + "\n"
                 + "Время: " + describeUserTime(config.time) + "\n"
                 + "Пользователи: " + (config.usernames.isEmpty() ? "пока нет" : String.join(", ", config.usernames));
@@ -1275,9 +1287,9 @@ public class TodoBot implements LongPollingSingleThreadUpdateConsumer {
     private String broadcastUsersText(long chatId) {
         BroadcastConfig config = getOrCreateBroadcast(chatId);
         if (config.usernames.isEmpty()) {
-            return "Пользователи рассылки: пока нет.";
+            return "Пользователи общей рассылки: пока нет.";
         }
-        return "Пользователи рассылки:\n" + String.join("\n", formatUsernames(config.usernames));
+        return "Пользователи общей рассылки:\n" + String.join("\n", formatUsernames(config.usernames));
     }
 
     private ReplyKeyboardMarkup mainMenuKeyboard() {
